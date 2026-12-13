@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import struct
+import time
 from datetime import datetime, timezone, timedelta
 
 import httpx
@@ -53,6 +54,31 @@ ALLOWED_SENDERS: list[str] = [s.strip() for s in _raw_senders.split(",") if s.st
 # 텔레그램으로만 전달할 발신 태그(쉼표 구분). 예: "CN-6s"
 _raw_tg_only = os.environ.get("TELEGRAM_ONLY_SENDERS", "").strip()
 TELEGRAM_ONLY_SENDERS: list[str] = [s.strip() for s in _raw_tg_only.split(",") if s.strip()] if _raw_tg_only else []
+
+# ── 정산 담당 봇용 인증번호 꺼내기 (2026-12-14) ─────────────────────────────
+# 미니PC 정산 수집 봇이 부성·글로벌 로그인 때 받은 문자 인증번호를 가져간다.
+# 키가 비어 있으면 /otp 자체가 없다(404). 키가 새도 아래 사이트 패턴에 맞는 문자만,
+# 그것도 최근 OTP_MAX_AGE초 안의 것만 나간다 — 다른 사이트 인증번호는 절대 나가지 않는다.
+OTP_PULL_KEY: str = os.environ.get("OTP_PULL_KEY", "")
+OTP_MAX_AGE: int = int(os.environ.get("OTP_MAX_AGE", "300"))
+
+
+def _parse_site_patterns(raw: str) -> dict[str, str]:
+    # 형식: "bsmobile=부성|bsmobile;gntel=글로벌|gntel"
+    out: dict[str, str] = {}
+    for part in raw.split(";"):
+        if "=" not in part:
+            continue
+        name, pattern = part.split("=", 1)
+        name, pattern = name.strip(), pattern.strip()
+        if name and pattern:
+            out[name] = pattern
+    return out
+
+
+OTP_SITE_PATTERNS: dict[str, str] = _parse_site_patterns(os.environ.get("OTP_SITE_PATTERNS", ""))
+_otp_hits: collections.deque = collections.deque(maxlen=200)
+OTP_RATE_PER_MIN = 30
 
 # ── 인증번호 추출 패턴 ───────────────────────────────────────────────────────
 PATTERNS: list[str] = [
@@ -264,6 +290,36 @@ async def codes_page(k: str = ""):
 </html>"""
 
 
+@app.get("/otp")
+async def otp_pull(request: Request, site: str = "", since: float = 0):
+    # 키가 없거나 틀리면 존재 자체를 숨긴다(404). 키는 헤더로만 받는다(URL·접속 로그에 남지 않게).
+    key = request.headers.get("x-otp-key", "")
+    if not OTP_PULL_KEY or not hmac.compare_digest(key.encode(), OTP_PULL_KEY.encode()):
+        raise HTTPException(status_code=404, detail="Not Found")
+    now = time.time()
+    while _otp_hits and now - _otp_hits[0] > 60:
+        _otp_hits.popleft()
+    if len(_otp_hits) >= OTP_RATE_PER_MIN:
+        raise HTTPException(status_code=429, detail="Too Many Requests")
+    _otp_hits.append(now)
+    pattern = OTP_SITE_PATTERNS.get(site)
+    if not pattern:
+        raise HTTPException(status_code=404, detail="Not Found")
+    for entry in code_history:  # 최신순
+        ts = entry.get("ts")
+        if ts is None or entry.get("otp_taken"):
+            continue
+        if ts < since or now - ts > OTP_MAX_AGE:
+            continue
+        if not re.search(pattern, f"{entry['sender']} {entry['message']}", re.IGNORECASE):
+            continue
+        entry["otp_taken"] = True  # 같은 번호를 두 번 내주지 않는다
+        logger.info("OTP 전달 | 사이트: %s", site)
+        return {"code": entry["code"], "ts": ts}
+    from fastapi.responses import Response
+    return Response(status_code=204)
+
+
 @app.get("/")
 async def root():
     return {"status": "정상", "message": "SMS 인증번호 전달 서버가 실행 중입니다."}
@@ -331,6 +387,7 @@ async def webhook(body: WebhookRequest):
         "sender": body.sender,
         "message": body.message.strip()[:100],
         "time": now_kst.strftime("%Y-%m-%d %H:%M:%S"),
+        "ts": time.time(),
     })
 
     if TELEGRAM_ENABLED and not TELEGRAM_ONLY_SENDERS:
