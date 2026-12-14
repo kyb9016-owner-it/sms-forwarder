@@ -128,6 +128,13 @@ def _parse_site_senders(raw: str) -> dict[str, set[str]]:
 # 사이트별 발신번호. 있으면 본문 패턴보다 우선한다(문자 본문엔 사이트 이름이 없음, 2026-12-14).
 OTP_SITE_SENDERS: dict[str, set[str]] = _parse_site_senders(os.environ.get("OTP_SITE_SENDERS", ""))
 OTP_BODY_PATTERN = r"인증코드"
+# 정산 전용 발신번호(부성·글로벌 등). 이 번호의 문자는 직원 조회 페이지·WeCom 에 내보내지 않고
+# 정산 봇(/otp)만 가져간다 — 개통 직원은 볼 필요가 없음(2026-12-14 사용자 결정).
+SETTLEMENT_ONLY_SENDERS: set[str] = set().union(*OTP_SITE_SENDERS.values()) if OTP_SITE_SENDERS else set()
+
+
+def is_settlement_only(sender: str) -> bool:
+    return bool(SETTLEMENT_ONLY_SENDERS) and kr_local_number(sender) in SETTLEMENT_ONLY_SENDERS
 _otp_hits: collections.deque = collections.deque(maxlen=200)
 OTP_RATE_PER_MIN = 30
 
@@ -301,6 +308,8 @@ async def codes_page(k: str = ""):
     for entry in code_history:
         if not entry["time"].startswith(today):
             continue
+        if is_settlement_only(entry["sender"]):
+            continue  # 정산 전용(부성·글로벌) — 직원 화면에 표시하지 않음
         sender = entry['sender']
         if len(sender) >= 4:
             sender = sender[:3] + "****" + sender[-4:]
@@ -452,7 +461,9 @@ async def webhook(body: WebhookRequest):
     else:
         results["telegram"] = "비활성화" if not TELEGRAM_ENABLED else "건너뜀(텔레그램 전용 발신 아님)"
 
-    if WECOM_ENABLED:
+    if is_settlement_only(body.sender):
+        results["wecom"] = "건너뜀(정산 전용 발신)"
+    elif WECOM_ENABLED:
         ok = await send_wecom(formatted)
         results["wecom"] = "성공" if ok else "실패"
     else:
