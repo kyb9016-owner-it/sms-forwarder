@@ -101,6 +101,33 @@ def _parse_site_patterns(raw: str) -> dict[str, str]:
 
 
 OTP_SITE_PATTERNS: dict[str, str] = _parse_site_patterns(os.environ.get("OTP_SITE_PATTERNS", ""))
+
+
+def kr_local_number(number: str) -> str:
+    """발신번호를 숫자만 남기고 +82/82 국가번호를 0으로 바꾼다(예: +82 2-1234-5678 → 0212345678)."""
+    d = re.sub(r"[^0-9]", "", number)
+    if d.startswith("82") and len(d) >= 10:
+        d = "0" + d[2:]
+    return d
+
+
+def _parse_site_senders(raw: str) -> dict[str, set[str]]:
+    # 형식: "bsmobile=021234567,0327194434;gntel=0327194434" — 번호는 아무 형식이나 넣어도 숫자만 비교
+    out: dict[str, set[str]] = {}
+    for part in raw.split(";"):
+        if "=" not in part:
+            continue
+        name, nums = part.split("=", 1)
+        name = name.strip()
+        found = {kr_local_number(n) for n in nums.split(",") if re.sub(r"[^0-9]", "", n)}
+        if name and found:
+            out[name] = found
+    return out
+
+
+# 사이트별 발신번호. 있으면 본문 패턴보다 우선한다(문자 본문엔 사이트 이름이 없음, 2026-12-14).
+OTP_SITE_SENDERS: dict[str, set[str]] = _parse_site_senders(os.environ.get("OTP_SITE_SENDERS", ""))
+OTP_BODY_PATTERN = r"인증코드"
 _otp_hits: collections.deque = collections.deque(maxlen=200)
 OTP_RATE_PER_MIN = 30
 
@@ -326,8 +353,9 @@ async def otp_pull(request: Request, site: str = "", since: float = 0):
     if len(_otp_hits) >= OTP_RATE_PER_MIN:
         raise HTTPException(status_code=429, detail="Too Many Requests")
     _otp_hits.append(now)
+    senders = OTP_SITE_SENDERS.get(site)
     pattern = OTP_SITE_PATTERNS.get(site)
-    if not pattern:
+    if not senders and not pattern:
         raise HTTPException(status_code=404, detail="Not Found")
     for entry in code_history:  # 최신순
         ts = entry.get("ts")
@@ -335,7 +363,11 @@ async def otp_pull(request: Request, site: str = "", since: float = 0):
             continue
         if ts < since or now - ts > OTP_MAX_AGE:
             continue
-        if not re.search(pattern, f"{entry['sender']} {entry['message']}", re.IGNORECASE):
+        if senders:
+            # 발신번호로 사이트를 가린다. 본문은 인증코드 문자인지만 본다.
+            if kr_local_number(entry["sender"]) not in senders or not re.search(OTP_BODY_PATTERN, entry["message"]):
+                continue
+        elif not re.search(pattern, f"{entry['sender']} {entry['message']}", re.IGNORECASE):
             continue
         entry["otp_taken"] = True  # 같은 번호를 두 번 내주지 않는다
         logger.info("OTP 전달 | 사이트: %s", site)
