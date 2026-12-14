@@ -34,6 +34,30 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# 비밀값이 로그에 남지 않게 (2026-12-14)
+# - httpx/httpcore INFO 로그는 요청 URL 전체를 찍어 WeCom corpsecret·access_token 이 남는다 → WARNING 이상만.
+# - uvicorn 접근 로그는 /codes?k=<CODES_KEY> 를 그대로 찍는다 → 쿼리 값을 가린다.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+_SECRET_QUERY_RE = re.compile(r"([?&](?:k|key|token|access_token|corpsecret)=)[^&\s\"]*", re.IGNORECASE)
+
+
+def redact_secrets(text: str) -> str:
+    return _SECRET_QUERY_RE.sub(r"\1***", text)
+
+
+class _RedactAccessLog(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(redact_secrets(a) if isinstance(a, str) else a for a in record.args)
+        elif isinstance(record.msg, str):
+            record.msg = redact_secrets(record.msg)
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_RedactAccessLog())
+
 # ── 환경변수 ─────────────────────────────────────────────────────────────────
 AUTH_TOKEN: str = os.environ.get("AUTH_TOKEN", "")
 # /codes 조회 키. 비어 있으면 페이지를 아예 열지 않는다(무인증 공개 방지, 2026-11-11).
